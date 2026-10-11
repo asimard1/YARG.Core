@@ -62,7 +62,7 @@ namespace YARG.Core.Chart
                     continue;
 
                 // Count phonemes
-                int phonemeCount = CountNonEmptySplits(phonemeSpan, ' ', '\t');
+                int phonemeCount = CountNonEmptySplits(phonemeSpan);
 
                 var phonemes = new string[phonemeCount];
                 int i = 0;
@@ -70,14 +70,14 @@ namespace YARG.Core.Chart
                 while (pos < phonemeSpan.Length && i < phonemeCount)
                 {
                     // Skip whitespace
-                    while (pos < phonemeSpan.Length && (phonemeSpan[pos] == ' ' || phonemeSpan[pos] == '\t'))
+                    while (pos < phonemeSpan.Length && char.IsWhiteSpace(phonemeSpan[pos]))
                         pos++;
 
                     if (pos >= phonemeSpan.Length)
                         break;
 
                     int start = pos;
-                    while (pos < phonemeSpan.Length && phonemeSpan[pos] != ' ' && phonemeSpan[pos] != '\t')
+                    while (pos < phonemeSpan.Length && !char.IsWhiteSpace(phonemeSpan[pos]))
                         pos++;
 
                     var phoneme = phonemeSpan.Slice(start, pos - start);
@@ -137,17 +137,17 @@ namespace YARG.Core.Chart
             return span.Slice(i);
         }
 
-        private static int CountNonEmptySplits(ReadOnlySpan<char> span, char a, char b)
+        private static int CountNonEmptySplits(ReadOnlySpan<char> span)
         {
             int count = 0;
             int i = 0;
             while (i < span.Length)
             {
-                while (i < span.Length && (span[i] == a || span[i] == b))
+                while (i < span.Length && char.IsWhiteSpace(span[i]))
                     i++;
                 if (i >= span.Length) break;
                 count++;
-                while (i < span.Length && span[i] != a && span[i] != b)
+                while (i < span.Length && !char.IsWhiteSpace(span[i]))
                     i++;
             }
             return count;
