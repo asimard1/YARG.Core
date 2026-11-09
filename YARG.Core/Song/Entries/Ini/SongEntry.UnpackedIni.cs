@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using YARG.Core.Chart.Loaders.UltraStar;
 using YARG.Core.Song.Cache;
 using YARG.Core.IO;
 using YARG.Core.IO.Ini;
@@ -24,12 +25,19 @@ namespace YARG.Core.Song
         private RBAudio<int> _indices = RBAudio<int>.Empty;
         private RBAudio<float> _panning = RBAudio<float>.Empty;
         private readonly AbridgedFileInfo? _dtaFile; // Fallback metadata dta used when there's no song.ini. FullName is relative to the song folder
+        // US only: the folder's mtime at scan time. Adding, removing or renaming a sibling
+        // chart changes it, which forces a rescan (and re-pairing) instead of trusting a
+        // cached entry that was scanned before that sibling existed.
+        private readonly DateTime _directoryLastWrite;
 
         public override EntryType SubType => EntryType.Ini;
 
         internal override void Serialize(MemoryStream stream, CacheWriteIndices node)
         {
             stream.WriteByte((byte) _chartFormat);
+            // Here, not with IniSubEntry's fields: cache reload checks the chart file exists
+            // before it reads those.
+            stream.Write(_chartFileName);
             stream.Write(_chartLastWrite.ToBinary(), Endianness.Little);
             stream.Write(_iniLastWrite.HasValue);
             if (_iniLastWrite.HasValue)
@@ -69,6 +77,17 @@ namespace YARG.Core.Song
             {
                 _dtaFile.Value.Serialize(stream);
             }
+
+            if (_chartFormat == ChartFormat.UltraStar)
+            {
+                // Empty name means this entry wasn't merged with a duet file.
+                stream.Write(_harmonyChartFileName);
+                if (_harmonyChartFileName.Length > 0)
+                {
+                    stream.Write(_harmonyChartLastWrite.ToBinary(), Endianness.Little);
+                }
+                stream.Write(_directoryLastWrite.ToBinary(), Endianness.Little);
+            }
             base.Serialize(stream, node);
         }
 
@@ -89,10 +108,13 @@ namespace YARG.Core.Song
 
             // Prefer a raw multi-channel .mogg (+ its channel-map sidecar) over split
             // stem files, when both are present.
-            var looseMoggMixer = TryLoadMoggAudio(subFiles, speed, volume, clampStemVolume, ignoreStems);
-            if (looseMoggMixer != null)
+            if (_chartFormat != ChartFormat.UltraStar)
             {
-                return looseMoggMixer;
+                var looseMoggMixer = TryLoadMoggAudio(subFiles, speed, volume, clampStemVolume, ignoreStems);
+                if (looseMoggMixer != null)
+                {
+                    return looseMoggMixer;
+                }
             }
 
             var mixer = GlobalAudioHandler.CreateMixer(ToString(), speed, volume, clampStemVolume: clampStemVolume,
@@ -101,6 +123,30 @@ namespace YARG.Core.Song
             {
                 YargLogger.LogError("Failed to create mixer!");
                 return null;
+            }
+
+            if (_chartFormat == ChartFormat.UltraStar)
+            {
+                // UltraStar has no stem convention -- the single audio file it references
+                // via #AUDIO/#MP3 is loaded directly as the primary (Song) stem.
+                if (!string.IsNullOrEmpty(_audioFile) && subFiles.TryGetValue(_audioFile, out var audioPath) &&
+                    !ignoreStems.Contains(SongStem.Song))
+                {
+                    var stream = new FileStream(audioPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+                    if (!mixer.AddChannel(stream, SongStem.Song))
+                    {
+                        stream.Dispose();
+                        YargLogger.LogFormatError("Failed to load stem file {0}", audioPath);
+                    }
+                }
+
+                if (mixer.Channels.Count == 0)
+                {
+                    YargLogger.LogError("Failed to add any stems!");
+                    mixer.Dispose();
+                    return null;
+                }
+                return mixer;
             }
 
             var addedCleanStems = new HashSet<SongStem>();
@@ -217,6 +263,15 @@ namespace YARG.Core.Song
             var stream = new FileStream(moggPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
             return MoggAudioLoader.BuildMixer(stream, ToString(), speed, volume, clampStemVolume,
                 in indices, in panning, ignoreStems);
+        }
+
+        /// <summary>UltraStar only, for now: its one #AUDIO file is the whole mix.</summary>
+        protected override bool TryGetExactAudioLength(FileCollection? files, out double seconds)
+        {
+            seconds = 0;
+            return _chartFormat == ChartFormat.UltraStar && files is { } collection
+                && collection.FindFile(FileCollection.ToKey(_audioFile), out var audio)
+                && AudioLengthReader.TryGetExactLength(audio.FullName, out seconds);
         }
 
         private static bool TryLoadStem(string stem, SongStem stemEnum, Dictionary<string, string> fileDictionary, StemMixer mixer)
@@ -425,6 +480,22 @@ namespace YARG.Core.Song
 
             return FixedArray.LoadFile(chartPath);
         }
+
+        protected override FixedArray<byte> GetHarmonyChartData()
+        {
+            if (_harmonyChartFileName.Length == 0)
+            {
+                return null;
+            }
+
+            string harmonyPath = Path.Combine(_location, _harmonyChartFileName);
+            if (!AbridgedFileInfo.Validate(harmonyPath, in _harmonyChartLastWrite))
+            {
+                return null;
+            }
+
+            return FixedArray.LoadFile(harmonyPath);
+        }
         #nullable restore
 
         private Dictionary<string, string> GetSubFiles()
@@ -434,7 +505,8 @@ namespace YARG.Core.Song
             {
                 foreach (var file in Directory.EnumerateFiles(_location))
                 {
-                    files.Add(file[(_location.Length + 1)..].ToLower(), file);
+                    // Lowercase keys: LoadMiloData/LoadVocData match extensions against them ordinally.
+                    files.Add(FileCollection.ToKey(file[(_location.Length + 1)..]), file);
                 }
             }
             return files;
@@ -442,8 +514,8 @@ namespace YARG.Core.Song
 
         private UnpackedIniEntry(string directory, in DateTime chartLastWrite, in DateTime? iniLastWrite, in ChartFormat format,
             string? shortname, string? updateMidiPath, string? updateMoggPath, string? updateImagePath,
-            AbridgedFileInfo? dtaFile)
-            : base(directory, in chartLastWrite, format)
+            AbridgedFileInfo? dtaFile, string chartFileName, in UltraStarCacheTail ultraStar)
+            : base(directory, in chartLastWrite, format, chartFileName, ultraStar.HarmonyChartFileName, ultraStar.HarmonyChartLastWrite)
         {
             _iniLastWrite = iniLastWrite;
             _shortname = shortname;
@@ -451,9 +523,58 @@ namespace YARG.Core.Song
             _updateMoggPath = updateMoggPath;
             _updateImagePath = updateImagePath;
             _dtaFile = dtaFile;
+            _directoryLastWrite = ultraStar.DirectoryLastWrite;
         }
 
-        public static ScanExpected<UnpackedIniEntry> ProcessNewEntry(string directory, FileInfo chartInfo, ChartFormat format, FileInfo? iniFile, FileInfo? dtaFile, string defaultPlaylist, IReadOnlyDictionary<string, IniUpdateInfo> iniUpdateInfos)
+        /// <summary>The UltraStar-only fields <see cref="Serialize"/> writes after the ini's.</summary>
+        private readonly struct UltraStarCacheTail
+        {
+            // Empty when the entry wasn't merged with a duet file.
+            public readonly string HarmonyChartFileName;
+            public readonly DateTime HarmonyChartLastWrite;
+            public readonly DateTime DirectoryLastWrite;
+
+            public UltraStarCacheTail(string harmonyChartFileName, in DateTime harmonyChartLastWrite, in DateTime directoryLastWrite)
+            {
+                HarmonyChartFileName = harmonyChartFileName;
+                HarmonyChartLastWrite = harmonyChartLastWrite;
+                DirectoryLastWrite = directoryLastWrite;
+            }
+
+            public static readonly UltraStarCacheTail None = new(string.Empty, default, default);
+
+            public static UltraStarCacheTail Read(ref FixedArrayStream stream)
+            {
+                string harmonyChartFileName = stream.ReadString();
+                var harmonyChartLastWrite = harmonyChartFileName.Length > 0 ? DateTime.FromBinary(stream.Read<long>(Endianness.Little)) : default;
+                var directoryLastWrite = DateTime.FromBinary(stream.Read<long>(Endianness.Little));
+                return new UltraStarCacheTail(harmonyChartFileName, in harmonyChartLastWrite, in directoryLastWrite);
+            }
+
+            /// <summary>
+            /// Whether the duet file and the folder are unchanged since the scan. The folder's
+            /// mtime catches a sibling chart being added, removed or renamed, which could change
+            /// how the folder's charts pair up.
+            /// </summary>
+            public bool IsStillValid(string directory)
+            {
+                if (HarmonyChartFileName.Length > 0 && !AbridgedFileInfo.Validate(Path.Combine(directory, HarmonyChartFileName), in HarmonyChartLastWrite))
+                {
+                    return false;
+                }
+                return Directory.Exists(directory) && AbridgedFileInfo.NormalizedLastWrite(new DirectoryInfo(directory)) == DirectoryLastWrite;
+            }
+        }
+
+        /// <param name="ultraStarChart"><paramref name="chartInfo"/>, already read and
+        /// header-scanned by the caller; otherwise the file is read here.</param>
+        /// <param name="duetChart">A duet file sharing this chart's audio (see
+        /// CacheHandler.ScanUltraStarCharts). This entry's LeadVocals and metadata still come
+        /// from <paramref name="chartInfo"/>, but HarmonyVocals comes from the duet.</param>
+        public static ScanExpected<UnpackedIniEntry> ProcessNewEntry(string directory, FileInfo chartInfo, ChartFormat format,
+            FileInfo? iniFile, FileInfo? dtaFile, string defaultPlaylist, FileCollection collection,
+            IReadOnlyDictionary<string, IniUpdateInfo> iniUpdateInfos, UltraStarChartFile? ultraStarChart = null,
+            UltraStarChartFile? duetChart = null)
         {
             IniModifierCollection iniModifiers;
             DateTime? iniLastWrite = default;
@@ -490,17 +611,26 @@ namespace YARG.Core.Song
                 dta = updateInfo.Dta;
             }
 
+            var ultraStar = UltraStarCacheTail.None;
+            if (format == ChartFormat.UltraStar)
+            {
+                var harmonyChartLastWrite = duetChart is { } duet ? AbridgedFileInfo.NormalizedLastWrite(duet.File) : default;
+                ultraStar = new UltraStarCacheTail(duetChart?.File.Name ?? string.Empty, in harmonyChartLastWrite,
+                    AbridgedFileInfo.NormalizedLastWrite(new DirectoryInfo(directory)));
+            }
+
             var entry = new UnpackedIniEntry(directory, AbridgedFileInfo.NormalizedLastWrite(chartInfo), in iniLastWrite, format,
-                shortname, updateMidiPath, updateMoggPath, updateImagePath, dtaInfo)
+                shortname, updateMidiPath, updateMoggPath, updateImagePath, dtaInfo, chartInfo.Name, in ultraStar)
             {
                 _indices = indices,
                 _panning = panning,
             };
             entry._metadata.Playlist = defaultPlaylist;
 
-            using var file = FixedArray.LoadFile(chartInfo.FullName);
+            using var ownedFile = ultraStarChart == null ? FixedArray.LoadFile(chartInfo.FullName) : null;
+            var file = ultraStarChart?.Data ?? ownedFile!;
 
-            var result = ScanChart(entry, file, iniModifiers);
+            var result = ScanChart(entry, file, iniModifiers, collection, ultraStarChart?.Header, duetChart);
             if (result != ScanResult.Success)
             {
                 return new ScanUnexpected(result);
@@ -549,8 +679,9 @@ namespace YARG.Core.Song
         {
             string directory = Path.Combine(baseDirectory, stream.ReadString());
             ref readonly var chart = ref CHART_FILE_TYPES[stream.ReadByte()];
+            string chartFileName = stream.ReadString();
             var chartLastWrite = DateTime.FromBinary(stream.Read<long>(Endianness.Little));
-            if (!AbridgedFileInfo.Validate(Path.Combine(directory, chart.Filename), chartLastWrite))
+            if (!AbridgedFileInfo.Validate(Path.Combine(directory, chartFileName), chartLastWrite))
             {
                 return null;
             }
@@ -605,11 +736,20 @@ namespace YARG.Core.Song
             }
             else if (!iniLastWrite.HasValue && Directory.EnumerateFiles(directory).Any(file => file.EndsWith(".dta", StringComparison.OrdinalIgnoreCase)))
             {
-                return null; // A metadata dta showed up since this entry was cached
+                if (chart.Format != ChartFormat.UltraStar)
+                {
+                    return null; // A metadata dta showed up since this entry was cached
+                }
+            }
+
+            var ultraStar = chart.Format == ChartFormat.UltraStar ? UltraStarCacheTail.Read(ref stream) : UltraStarCacheTail.None;
+            if (chart.Format == ChartFormat.UltraStar && !ultraStar.IsStillValid(directory))
+            {
+                return null;
             }
 
             var entry = new UnpackedIniEntry(directory, in chartLastWrite, in iniLastWrite, chart.Format,
-                shortname, updateMidiPath, updateMoggPath, updateImagePath, dtaFile)
+                shortname, updateMidiPath, updateMoggPath, updateImagePath, dtaFile, chartFileName, in ultraStar)
             {
                 _indices = indices,
                 _panning = panning,
@@ -622,6 +762,7 @@ namespace YARG.Core.Song
         {
             string directory = Path.Combine(baseDirectory, stream.ReadString());
             ref readonly var chart = ref CHART_FILE_TYPES[stream.ReadByte()];
+            string chartFileName = stream.ReadString();
             var chartLastWrite = DateTime.FromBinary(stream.Read<long>(Endianness.Little));
             DateTime? iniLastWrite = stream.ReadBoolean() ? DateTime.FromBinary(stream.Read<long>(Endianness.Little)) : default;
             string? shortname = stream.ReadBoolean() ? stream.ReadString() : null;
@@ -635,8 +776,9 @@ namespace YARG.Core.Song
             IniAudioSerializer.ReadAudio(ref panning, ref stream);
 
             AbridgedFileInfo? dtaFile = stream.ReadBoolean() ? new AbridgedFileInfo(ref stream) : default;
+            var ultraStar = chart.Format == ChartFormat.UltraStar ? UltraStarCacheTail.Read(ref stream) : UltraStarCacheTail.None;
             var entry = new UnpackedIniEntry(directory, in chartLastWrite, in iniLastWrite, chart.Format,
-                shortname, updateMidiPath, updateMoggPath, updateImagePath, dtaFile)
+                shortname, updateMidiPath, updateMoggPath, updateImagePath, dtaFile, chartFileName, in ultraStar)
             {
                 _indices = indices,
                 _panning = panning,
